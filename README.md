@@ -68,7 +68,12 @@ Running `python examples/chaos_demo.py` injects a **Silent Disconnect** (`feed_a
 ### Quick Start & Offline Test Suite
 
 ```bash
-# 1. Install in editable mode with dev dependencies
+# 1. Create and activate virtual environment
+python -m venv .venv
+# Windows (PowerShell): .\.venv\Scripts\Activate.ps1
+# Linux / macOS:       source .venv/bin/activate
+
+# 2. Install in editable mode with dev dependencies
 pip install -e ".[dev]"
 
 # 2. Run offline test suite (auto-exits after ~5s)
