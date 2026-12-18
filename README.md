@@ -59,7 +59,7 @@ Running `python examples/chaos_demo.py` injects a **Silent Disconnect** (`feed_a
 [bybit BTCUSDT] Disconnected (TimeoutError: Silent disconnect detected: feed_age_ms=434.168 > threshold=400.0). Scheduling reconnect...
 [t=1.50s] state=CONNECTING   | trustworthy=False | age=450.635ms | seq= 501 | bid=95005.5 | ask=95006.0 | reconn=2 | rest_ok=1
 [t=1.65s] state=CONNECTED    | trustworthy=True  | age=162.193ms | seq= 200 | bid=95002.0 | ask=95003.0 | reconn=2 | rest_ok=1
-[Bybit BTCUSDT] Integrity violation: Out-of-order or duplicate seq for BTCUSDT: new_seq=150 <= last_seq=200
+[Bybit BTCUSDT] Integrity violation: Orderbook update gap for BTCUSDT: expected u=201, got u=205
 [t=1.80s] state=CONNECTED    | trustworthy=True  | age=124.795ms | seq= 500 | bid=95005.0 | ask=95006.0 | reconn=2 | rest_ok=2
 [t=1.95s] state=CONNECTED    | trustworthy=True  | age=17.154ms  | seq= 501 | bid=95005.5 | ask=95006.0 | reconn=2 | rest_ok=2
 [t=2.10s] state=CONNECTED    | trustworthy=True  | age=182.625ms | seq= 501 | bid=95005.5 | ask=95006.0 | reconn=2 | rest_ok=2
