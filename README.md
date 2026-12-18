@@ -1,4 +1,4 @@
-[![CI](https://github.com)](https://github.com)
+[![CI](https://github.comSpaseMaker/spreadgate-websocket_MOD-01/actions/workflows/ci.yml/badge.svg)](https://github.comSpaseMaker/spreadgate-websocket_MOD-01/actions/workflows/ci.yml)
 
 # spreadgate-websocket_MOD-01 (`spreadgate-guard`)
 
@@ -69,17 +69,19 @@ Running `python examples/chaos_demo.py` injects a **Silent Disconnect** (`feed_a
 
 ```bash
 # 1. Create and activate virtual environment
+# Windows (PowerShell - use full path to python.exe if not in PATH):
 python -m venv .venv
-# Windows (PowerShell): .\.venv\Scripts\Activate.ps1
-# Linux / macOS:       source .venv/bin/activate
+.\.venv\Scripts\Activate.ps1
+# Linux / macOS:
+# python3 -m venv .venv && source .venv/bin/activate
 
 # 2. Install in editable mode with dev dependencies
 pip install -e ".[dev]"
 
-# 2. Run offline test suite (auto-exits after ~5s)
-pytest -v
+# 3. Run offline test suite
+pytest
 
-# 3. Run chaos & self-healing simulation (auto-exits after ~2.1s, press Ctrl+C to interrupt)
+# 4. Run chaos & self-healing simulation (auto-exits after ~2.1s)
 python examples/chaos_demo.py
 ```
 
