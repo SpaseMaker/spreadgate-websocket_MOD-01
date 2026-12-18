@@ -87,3 +87,41 @@ async def test_silent_disconnect_watchdog_triggers_auto_reconnect() -> None:
         await asyncio.wait_for(task, timeout=2.0)
         server.close()
         await server.wait_closed()
+
+async def test_clean_peer_close_triggers_auto_reconnect() -> None:
+    connections_seen = 0
+    second_connection_ready = asyncio.Event()
+
+    async def handler(ws):
+        nonlocal connections_seen
+        connections_seen += 1
+        if connections_seen == 1:
+            await ws.send(json.dumps({"hello": 1}))
+            await ws.close(code=1000, reason="Normal close")
+        else:
+            await ws.send(json.dumps({"hello": 2}))
+            second_connection_ready.set()
+            await asyncio.sleep(5.0)
+
+    server = await websockets.serve(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    telemetry = StreamTelemetry(exchange="mock", symbol="BTCUSDT", stale_threshold_ms=5000.0)
+    telemetry.is_synchronized = True
+
+    client = ResilientWebSocketClient(
+        url=f"ws://127.0.0.1:{port}",
+        telemetry=telemetry,
+        on_message=lambda raw: asyncio.sleep(0),
+        base_backoff_sec=0.05,
+        max_backoff_sec=0.1,
+    )
+    task = asyncio.create_task(client.start())
+    try:
+        await asyncio.wait_for(second_connection_ready.wait(), timeout=3.0)
+        assert connections_seen >= 2
+        assert telemetry.reconnect_count >= 1
+    finally:
+        await client.stop()
+        await asyncio.wait_for(task, timeout=2.0)
+        server.close()
+        await server.wait_closed()

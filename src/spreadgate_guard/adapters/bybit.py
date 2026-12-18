@@ -1,48 +1,41 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from typing import Optional
+from decimal import Decimal
+from typing import Any, Optional
 
 import httpx
 from websockets.asyncio.client import ClientConnection
 
 from ..client import ResilientWebSocketClient
 from ..orderbook import CrossedBookError, LocalOrderBook
-from ..telemetry import StreamTelemetry
+from ..telemetry import StreamTelemetry, normalize_exchange_ts_ms
 
 logger = logging.getLogger(__name__)
 
 
-class SequenceGapError(Exception):
-    """Raised when Bybit delta sequence ID is not strictly greater than last_seq."""
+class SequenceGapError(RuntimeError):
+    """Raised when incoming Bybit orderbook update ID (u) breaks strict continuity."""
 
 
 class BybitSpotAdapter:
-    """
-    Reference Market Data Adapter for Bybit Spot v5:
-    - Subscribes to orderbook.{depth}.{symbol}
-    - Handles 'snapshot' and 'delta'
-    - Handles u == 1 reset
-    - Enforces strict sequence growth (new_seq > last_seq) & Crossed Book Guard
-    - Automatically triggers REST reconciliation on sequence gap or crossed book
-    """
-
-    DEFAULT_WS_URL = "wss://stream.bybit.com/v5/public/spot"
-    DEFAULT_REST_URL = "https://api.bybit.com/v5/market/orderbook"
+    WS_URL = "wss://https://bybit.com"
+    REST_URL = "https://bybit.com"
 
     def __init__(
         self,
         symbol: str = "BTCUSDT",
         depth: int = 50,
-        ws_url: str = DEFAULT_WS_URL,
-        rest_url: str = DEFAULT_REST_URL,
+        ws_url: str = WS_URL,
+        rest_url: str = REST_URL,
         stale_threshold_ms: float = 2000.0,
         http_client: Optional[httpx.AsyncClient] = None,
     ) -> None:
         self.symbol = symbol.upper()
         self.depth = depth
-        self.ws_url = ws_url
+        self.topic = f"orderbook.{depth}.{self.symbol}"
         self.rest_url = rest_url
 
         self.telemetry = StreamTelemetry(
@@ -50,19 +43,22 @@ class BybitSpotAdapter:
             symbol=self.symbol,
             stale_threshold_ms=stale_threshold_ms,
         )
-        self.orderbook = LocalOrderBook(symbol=self.symbol, depth=depth)
-        self._owns_http = http_client is None
+        self.orderbook = LocalOrderBook(symbol=self.symbol)
+        self._external_http = http_client is not None
         self._http = http_client or httpx.AsyncClient(timeout=5.0)
+        self._recovery_lock = asyncio.Lock()
 
-        self.rest_reconciliations: int = 0
-        self.successful_recoveries: int = 0
-        self.failed_recoveries: int = 0
+        self.sequence_gaps = 0
+        self.crossed_books = 0
+        self.recovery_attempts = 0
+        self.successful_recoveries = 0
+        self.last_cross_seq: Optional[int] = None
 
         self.client = ResilientWebSocketClient(
-            url=self.ws_url,
+            url=ws_url,
             telemetry=self.telemetry,
-            on_message=self._handle_ws_message,
-            on_connected=self._on_ws_connected,
+            on_message=self._on_raw_message,
+            on_connected=self._on_connected,
             ping_payload=json.dumps({"op": "ping"}),
             ping_interval_sec=15.0,
         )
@@ -72,108 +68,114 @@ class BybitSpotAdapter:
 
     async def stop(self) -> None:
         await self.client.stop()
-        if self._owns_http:
+        if not self._external_http:
             await self._http.aclose()
 
-    async def _on_ws_connected(self, ws: ClientConnection) -> None:
-        self.orderbook.clear()
+    async def _on_connected(self, ws: ClientConnection) -> None:
         self.telemetry.is_synchronized = False
-        sub_msg = {
-            "op": "subscribe",
-            "args": [f"orderbook.{self.depth}.{self.symbol}"],
-        }
+        self.orderbook.clear()
+        sub_msg = {"op": "subscribe", "args": [self.topic]}
         await ws.send(json.dumps(sub_msg))
 
-    async def _handle_ws_message(self, raw_msg: str | bytes) -> None:
+    async def _on_raw_message(self, raw_msg: str | bytes) -> None:
         text = raw_msg.decode("utf-8") if isinstance(raw_msg, bytes) else raw_msg
         payload = json.loads(text)
 
         if not isinstance(payload, dict):
             return
 
-        if "op" in payload and "topic" not in payload:
+        if payload.get("op") in ("pong", "subscribe") or "ret_msg" in payload:
             self.telemetry.record_message()
             return
 
-        topic = payload.get("topic", "")
-        if not topic.startswith(f"orderbook.{self.depth}.{self.symbol}"):
+        if payload.get("topic") != self.topic:
             return
 
-        exch_ts = payload.get("ts")
-        self.telemetry.record_message(exch_ts=exch_ts)
-
         msg_type = payload.get("type")
-        data = payload.get("data") or {}
+        data = payload.get("data")
+        if not isinstance(data, dict) or msg_type not in ("snapshot", "delta"):
+            return
 
-        bids = data.get("b", [])
-        asks = data.get("a", [])
-        update_id = data.get("u")
-        seq = data.get("seq")
-        effective_seq = int(seq) if seq is not None else (int(update_id) if update_id is not None else None)
-
+        exchange_ts = normalize_exchange_ts_ms(payload.get("ts"))
         try:
-            if msg_type == "snapshot" or update_id == 1:
-                self.orderbook.apply_snapshot(bids=bids, asks=asks, seq=effective_seq)
-                self.telemetry.is_synchronized = True
-                return
-
-            if msg_type == "delta":
-                if not self.orderbook.is_synchronized:
-                    await self.reconcile_via_rest()
-                    return
-
-                if (
-                    effective_seq is not None
-                    and self.orderbook.last_seq is not None
-                    and effective_seq <= self.orderbook.last_seq
-                ):
-                    raise SequenceGapError(
-                        f"Out-of-order or duplicate seq for {self.symbol}: "
-                        f"new_seq={effective_seq} <= last_seq={self.orderbook.last_seq}"
-                    )
-
-                self.orderbook.apply_delta(bids=bids, asks=asks, seq=effective_seq)
-                self.telemetry.is_synchronized = True
-
+            self._apply_orderbook_payload(msg_type=msg_type, data=data)
+            self.telemetry.record_message(exchange_ts)
         except (SequenceGapError, CrossedBookError) as exc:
             logger.warning("[Bybit %s] Integrity violation: %s", self.symbol, exc)
-            self.telemetry.record_sequence_gap()
-            self.orderbook.is_synchronized = False
-            await self.reconcile_via_rest()
-
-    async def reconcile_via_rest(self) -> bool:
-        self.rest_reconciliations += 1
-        try:
-            resp = await self._http.get(
-                self.rest_url,
-                params={
-                    "category": "spot",
-                    "symbol": self.symbol,
-                    "limit": self.depth,
-                },
-            )
-            resp.raise_for_status()
-            body = resp.json()
-            if body.get("retCode") != 0:
-                raise RuntimeError(f"Bybit REST error: {body}")
-
-            result = body["result"]
-            bids = result.get("b", [])
-            asks = result.get("a", [])
-            seq = result.get("seq") or result.get("u")
-            exch_ts = result.get("ts") or body.get("time")
-
-            self.orderbook.apply_snapshot(
-                bids=bids,
-                asks=asks,
-                seq=int(seq) if seq is not None else None,
-            )
-            self.telemetry.record_message(exch_ts=exch_ts)
-            self.telemetry.is_synchronized = True
-            self.successful_recoveries += 1
-            return True
-        except Exception as exc:
-            logger.error("[Bybit %s] REST reconciliation failed: %s", self.symbol, exc)
             self.telemetry.is_synchronized = False
-            self.failed_recoveries += 1
-            return False
+            self.orderbook.clear()
+            await self.recover_from_rest()
+
+    def _apply_orderbook_payload(self, msg_type: str, data: dict[str, Any]) -> None:
+        raw_u = data.get("u")
+        if raw_u is None:
+            return
+        update_id = int(raw_u)
+        cross_seq = int(data["seq"]) if data.get("seq") is not None else None
+        bids = [(Decimal(p), Decimal(q)) for p, q in data.get("b", [])]
+        asks = [(Decimal(p), Decimal(q)) for p, q in data.get("a", [])]
+
+        if msg_type == "snapshot":
+            self.orderbook.apply_snapshot(bids=bids, asks=asks, seq=update_id)
+            self.last_cross_seq = cross_seq
+            self.telemetry.is_synchronized = True
+            return
+
+        if self.orderbook.last_seq is None:
+            raise SequenceGapError(
+                f"Received delta u={update_id} before initial snapshot for {self.symbol}"
+            )
+
+        if update_id == 1:
+            logger.info("[Bybit %s] Detected engine reset u==1; resetting book.", self.symbol)
+            self.orderbook.clear()
+            self.orderbook.apply_snapshot(bids=bids, asks=asks, seq=1)
+            self.last_cross_seq = cross_seq
+            self.telemetry.is_synchronized = True
+            return
+
+        expected_u = self.orderbook.last_seq + 1
+        if update_id != expected_u:
+            self.sequence_gaps += 1
+            raise SequenceGapError(
+                f"Orderbook update gap for {self.symbol}: expected u={expected_u}, got u={update_id}"
+            )
+
+        try:
+            self.orderbook.apply_delta(bids=bids, asks=asks, seq=update_id)
+            self.last_cross_seq = cross_seq
+        except CrossedBookError:
+            self.crossed_books += 1
+            raise
+
+    async def recover_from_rest(self) -> bool:
+        async with self._recovery_lock:
+            self.recovery_attempts += 1
+            try:
+                resp = await self._http.get(
+                    self.rest_url,
+                    params={"category": "spot", "symbol": self.symbol, "limit": self.depth},
+                )
+                resp.raise_for_status()
+                body = resp.json()
+                if body.get("retCode") != 0:
+                    raise RuntimeError(f"Bybit REST error: {body}")
+
+                result = body["result"]
+                update_id = int(result["u"])
+                cross_seq = int(result["seq"]) if result.get("seq") is not None else None
+                bids = [(Decimal(p), Decimal(q)) for p, q in result.get("b", [])]
+                asks = [(Decimal(p), Decimal(q)) for p, q in result.get("a", [])]
+
+                self.orderbook.apply_snapshot(bids=bids, asks=asks, seq=update_id)
+                self.last_cross_seq = cross_seq
+                self.telemetry.is_synchronized = True
+                self.telemetry.record_message(
+                    normalize_exchange_ts_ms(result.get("ts"))
+                )
+                self.successful_recoveries += 1
+                return True
+            except Exception as exc:
+                self.telemetry.is_synchronized = False
+                logger.error("[Bybit %s] REST recovery failed: %s", self.symbol, exc)
+                return False

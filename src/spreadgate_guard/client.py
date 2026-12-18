@@ -79,7 +79,7 @@ class ResilientWebSocketClient:
                         )
 
                     done, pending = await asyncio.wait(
-                        tasks, return_when=asyncio.FIRST_EXCEPTION
+                        tasks, return_when=asyncio.FIRST_COMPLETED
                     )
                     for task in pending:
                         task.cancel()
@@ -89,6 +89,9 @@ class ResilientWebSocketClient:
                         exc = task.exception()
                         if exc is not None:
                             raise exc
+
+                    if not self._stop_event.is_set():
+                        raise ConnectionError("WebSocket stream closed cleanly by peer (EOF)")
 
             except asyncio.CancelledError:
                 break

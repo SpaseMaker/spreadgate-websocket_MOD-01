@@ -1,3 +1,5 @@
+[![CI](https://github.com)](https://github.com)
+
 # spreadgate-websocket_MOD-01 (`spreadgate-guard`)
 
 > **Market data reliability module: asynchronous WebSocket reconnect, silent-hang detection, and deterministic L2 orderbook integrity.**
