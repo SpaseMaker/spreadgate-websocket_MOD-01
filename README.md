@@ -1,4 +1,6 @@
-[![CI](https://github.comSpaseMaker/spreadgate-websocket_MOD-01/actions/workflows/ci.yml/badge.svg)](https://github.comSpaseMaker/spreadgate-websocket_MOD-01/actions/workflows/ci.yml)
+[![CI](https://github.com)](https://github.com)
+
+**Language / Мова:** English | [Українська](README.uk.md)
 
 # spreadgate-websocket_MOD-01 (`spreadgate-guard`)
 
